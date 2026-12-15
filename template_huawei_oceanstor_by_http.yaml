@@ -1,0 +1,1279 @@
+zabbix_export:
+  version: '7.0'
+  template_groups:
+    - uuid: 7c2cb727f85b492d88cd56e17127c64d
+      name: Templates/SAN
+  templates:
+    - uuid: a1b2c3d4e5f6478990123456789abcde
+      template: 'Huawei OceanStor Universal by HTTP'
+      name: 'Huawei OceanStor Universal by HTTP'
+      groups:
+        - name: Templates/SAN
+      items:
+        - uuid: '11111111111141118111111111111103'
+          name: 'OceanStor: Active Critical/Major Alarms Count'
+          type: DEPENDENT
+          key: oceanstor.alarms.count
+          delay: '0'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value);
+                  var alarms = data.alarms || [];
+                  var critical = alarms.filter(function(a) { return parseInt(a.level) >= 4; });
+                  return critical.length;
+          master_item:
+            key: oceanstor.api.get
+          tags:
+            - tag: component
+              value: alarms
+          triggers:
+            - uuid: '22222222222242228222222222222203'
+              expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.alarms.count)>0'
+              name: 'OceanStor: Обнаружены активные критические аварии ({ITEM.LASTVALUE} шт.)'
+              priority: HIGH
+        - uuid: '11111111111141118111111111111104'
+          name: 'OceanStor: Active Alarms Details'
+          type: DEPENDENT
+          key: oceanstor.alarms.details
+          delay: '0'
+          value_type: TEXT
+          trends: '0'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value);
+                  var alarms = data.alarms || [];
+                  if (alarms.length === 0) return 'No active alarms';
+                  return alarms.map(function(a) {
+                      return '[Lvl:' + a.level + '] ' + a.name + ' (' + a.location + ')';
+                  }).join(' | ');
+          master_item:
+            key: oceanstor.api.get
+          tags:
+            - tag: component
+              value: alarms
+        - uuid: '11111111111141118111111111111101'
+          name: 'OceanStor: Get API Data'
+          type: SCRIPT
+          key: oceanstor.api.get
+          history: '0'
+          value_type: TEXT
+          trends: '0'
+          params: |
+            var params = JSON.parse(value);
+            var req = new HttpRequest();
+            req.addHeader('Content-Type: application/json');
+            req.addHeader('Accept: application/json');
+            
+            // 1. Авторизация и получение iBaseToken
+            var loginUrl = params.url + '/deviceManager/rest/xxxxx/sessions';
+            var resp = req.post(loginUrl, JSON.stringify({
+                username: params.user,
+                password: params.password,
+                scope: '0'
+            }));
+            
+            if (req.getStatus() !== 200) {
+                throw 'Auth HTTP error: ' + req.getStatus() + ' ' + resp;
+            }
+            
+            var authData = JSON.parse(resp);
+            if (authData.error && authData.error.code !== 0) {
+                throw 'Auth API error: ' + authData.error.description;
+            }
+            
+            var baseUrl = params.url + '/deviceManager/rest/' + authData.data.deviceid;
+            req.addHeader('iBaseToken: ' + authData.data.iBaseToken);
+            
+            function fetchEndpoint(endpoint) {
+                try {
+                    var r = req.get(baseUrl + endpoint);
+                    var parsed = JSON.parse(r);
+                    return Array.isArray(parsed.data) ? parsed.data : [];
+                } catch (e) {
+                    return [];
+                }
+            }
+            
+            function fetchAllPages(baseEndpoint) {
+                var all = [];
+                var step = 100;
+                var start = 0;
+                var sep = (baseEndpoint.indexOf('?') === -1) ? '?' : '&';
+            
+                while (true) {
+                    var chunk = fetchEndpoint(baseEndpoint + sep + 'range=[' + start + '-' + (start + step) + ']');
+                    if (chunk.length === 0) break;
+                    all = all.concat(chunk);
+                    if (chunk.length < step) break;
+                    start += step;
+                }
+                return all;
+            }
+            
+            // 2. Сбор файловых систем и квот
+            var filesystems = fetchAllPages('/filesystem');
+            var allQuotas = [];
+            
+            filesystems.forEach(function(fs) {
+                var qts = fetchAllPages('/fs_quota?PARENTTYPE=40&PARENTID=' + fs.ID);
+                if (qts.length > 0) {
+                    allQuotas = allQuotas.concat(qts);
+                }
+            });
+            
+            var bbus = fetchEndpoint('/bbu');
+            if (bbus.length === 0) {
+                bbus = fetchEndpoint('/backup_power');
+            }
+            
+            // 3. Полный сбор всех компонентов СХД
+            var result = {
+                system: fetchEndpoint('/system/')[0] || {},
+                alarms: fetchEndpoint('/alarm/currentalarm'),
+                controllers: fetchEndpoint('/controller'),
+                disks: fetchAllPages('/disk'),
+                pools: fetchEndpoint('/storagepool'),
+                filesystems: filesystems,
+                quotas: allQuotas,
+                psus: fetchEndpoint('/power'),
+                fans: fetchEndpoint('/fan'),
+                eth_ports: fetchEndpoint('/eth_port'),
+                fc_ports: fetchEndpoint('/fc_port'),
+                bbus: bbus,
+                enclosures: fetchEndpoint('/enclosure'),
+                luns: fetchAllPages('/lun'),
+                lifs: fetchAllPages('/lif')
+            };
+            
+            // 4. Закрытие сессии
+            try {
+                req.delete(baseUrl + '/sessions');
+            } catch (e) {}
+            
+            return JSON.stringify(result);
+          parameters:
+            - name: password
+              value: '{$HUAWEI.API.PASSWORD}'
+            - name: url
+              value: '{$HUAWEI.API.URL}'
+            - name: user
+              value: '{$HUAWEI.API.USER}'
+        - uuid: '11111111111141118111111111111102'
+          name: 'OceanStor: System Health Status'
+          type: DEPENDENT
+          key: oceanstor.system.health
+          delay: '0'
+          valuemap:
+            name: 'Huawei OceanStor Health Status'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value);
+                  if (data.system && data.system.HEALTHSTATUS !== undefined) {
+                      return data.system.HEALTHSTATUS;
+                  }
+                  var ok = true;
+                  (data.controllers || []).forEach(function(c) { if (c.HEALTHSTATUS != 1) ok = false; });
+                  (data.pools || []).forEach(function(p) { if (p.HEALTHSTATUS != 1) ok = false; });
+                  (data.disks || []).forEach(function(d) { if (d.HEALTHSTATUS != 1) ok = false; });
+                  (data.alarms || []).forEach(function(a) { if (parseInt(a.level) >= 4) ok = false; });
+                  return ok ? 1 : 2;
+          master_item:
+            key: oceanstor.api.get
+          tags:
+            - tag: component
+              value: system
+          triggers:
+            - uuid: '22222222222242228222222222222201'
+              expression: 'nodata(/Huawei OceanStor Universal by HTTP/oceanstor.system.health,5m)=1'
+              name: 'OceanStor: Нет данных от REST API более 5 минут'
+              priority: HIGH
+            - uuid: '22222222222242228222222222222202'
+              expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.system.health)<>1'
+              name: 'OceanStor: Статус здоровья системы не в норме (Status={ITEM.LASTVALUE})'
+              priority: DISASTER
+      discovery_rules:
+        - uuid: '33333333333343338333333333333309'
+          name: 'Discovery: Battery (BBU)'
+          type: DEPENDENT
+          key: oceanstor.discovery.bbu
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444415'
+              name: 'BBU [{#BBU.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.bbu.health[{#BBU.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.bbus[?(@.ID == "{#BBU.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: power
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555513'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.bbu.health[{#BBU.ID}])<>1'
+                  name: 'BBU [{#BBU.LOC}]: Ошибка или деградация батареи кэша (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#BBU.ID}'
+              path: $.ID
+            - lld_macro: '{#BBU.LOC}'
+              path: $.LOCATION
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.bbus
+        - uuid: '33333333333343338333333333333303'
+          name: 'Discovery: Controllers'
+          type: DEPENDENT
+          key: oceanstor.discovery.controllers
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444405'
+              name: 'Controller [{#CTRL.LOC}]: CPU Usage'
+              type: DEPENDENT
+              key: 'oceanstor.ctrl.cpu[{#CTRL.ID}]'
+              delay: '0'
+              units: '%'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.controllers[?(@.ID == "{#CTRL.ID}")].CPUUSAGE.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: controllers
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555519'
+                  expression: 'avg(/Huawei OceanStor Universal by HTTP/oceanstor.ctrl.cpu[{#CTRL.ID}],5m)>{$HUAWEI.CTRL.CPU.WARN}'
+                  name: 'Controller [{#CTRL.LOC}]: Высокая загрузка CPU ({ITEM.LASTVALUE}%)'
+                  priority: WARNING
+            - uuid: '44444444444444448444444444444404'
+              name: 'Controller [{#CTRL.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.ctrl.health[{#CTRL.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.controllers[?(@.ID == "{#CTRL.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: controllers
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555504'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.ctrl.health[{#CTRL.ID}])<>1'
+                  name: 'Controller [{#CTRL.LOC}]: Проблема с контроллером (Status={ITEM.LASTVALUE})'
+                  priority: DISASTER
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#CTRL.ID}'
+              path: $.ID
+            - lld_macro: '{#CTRL.LOC}'
+              path: $.LOCATION
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.controllers
+        - uuid: '33333333333343338333333333333302'
+          name: 'Discovery: Disks'
+          type: DEPENDENT
+          key: oceanstor.discovery.disks
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444403'
+              name: 'Disk [{#DISK.LOC} - {#DISK.MODEL}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.disk.health[{#DISK.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.disks[?(@.ID == "{#DISK.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: disks
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555503'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.disk.health[{#DISK.ID}])<>1'
+                  name: 'Disk [{#DISK.LOC}]: Отказ или предсбойное состояние диска (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+            - uuid: '44444444444444448444444444444414'
+              name: 'Disk [{#DISK.LOC}]: Temperature'
+              type: DEPENDENT
+              key: 'oceanstor.disk.temp[{#DISK.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: °C
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.disks[?(@.ID == "{#DISK.ID}")].TEMPERATURE.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: disks
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555512'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.disk.temp[{#DISK.ID}])>{$HUAWEI.DISK.TEMP.WARN}'
+                  name: 'Disk [{#DISK.LOC}]: Высокая температура диска ({ITEM.LASTVALUE}°C)'
+                  priority: WARNING
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#DISK.ID}'
+              path: $.ID
+            - lld_macro: '{#DISK.LOC}'
+              path: $.LOCATION
+            - lld_macro: '{#DISK.MODEL}'
+              path: $.MODEL
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.disks
+        - uuid: '33333333333343338333333333333310'
+          name: 'Discovery: Enclosures'
+          type: DEPENDENT
+          key: oceanstor.discovery.enclosure
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444416'
+              name: 'Enclosure [{#ENC.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.enc.health[{#ENC.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.enclosures[?(@.ID == "{#ENC.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: enclosures
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555514'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.enc.health[{#ENC.ID}])<>1'
+                  name: 'Enclosure [{#ENC.LOC}]: Ошибка дисковой полки (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+            - uuid: '44444444444444448444444444444417'
+              name: 'Enclosure [{#ENC.LOC}]: Temperature'
+              type: DEPENDENT
+              key: 'oceanstor.enc.temp[{#ENC.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: °C
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.enclosures[?(@.ID == "{#ENC.ID}")].TEMPERATURE.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: enclosures
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555515'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.enc.temp[{#ENC.ID}])>{$HUAWEI.ENC.TEMP.WARN}'
+                  name: 'Enclosure [{#ENC.LOC}]: Высокая температура полки ({ITEM.LASTVALUE}°C)'
+                  priority: WARNING
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#ENC.ID}'
+              path: $.ID
+            - lld_macro: '{#ENC.LOC}'
+              path: $.LOCATION
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.enclosures
+        - uuid: '33333333333343338333333333333307'
+          name: 'Discovery: Ethernet Ports'
+          type: DEPENDENT
+          key: oceanstor.discovery.eth
+          delay: '0'
+          filter:
+            conditions:
+              - macro: '{#ETH.STATUS}'
+                value: ^10$
+                formulaid: A
+          item_prototypes:
+            - uuid: '44444444444444448444444444444410'
+              name: 'ETH Port [{#ETH.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.eth.health[{#ETH.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.eth_ports[?(@.ID == "{#ETH.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555508'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.eth.health[{#ETH.ID}])<>1'
+                  name: 'ETH Port [{#ETH.LOC}]: Ошибка порта (Status={ITEM.LASTVALUE})'
+                  priority: AVERAGE
+            - uuid: '44444444444444448444444444444411'
+              name: 'ETH Port [{#ETH.LOC}]: Link Status'
+              type: DEPENDENT
+              key: 'oceanstor.eth.link[{#ETH.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.eth_ports[?(@.ID == "{#ETH.ID}")].RUNNINGSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555509'
+                  expression: 'change(/Huawei OceanStor Universal by HTTP/oceanstor.eth.link[{#ETH.ID}])<>0 and last(/Huawei OceanStor Universal by HTTP/oceanstor.eth.link[{#ETH.ID}])<>10'
+                  name: 'ETH Port [{#ETH.LOC}]: Потеря линка (Link Down)'
+                  priority: AVERAGE
+            - uuid: '44444444444444448444444444444423'
+              name: 'ETH Port [{#ETH.LOC}]: Bits received'
+              type: DEPENDENT
+              key: 'oceanstor.eth.rx[{#ETH.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: bps
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var port = (data.eth_ports || []).filter(function(p) { return p.ID == "{#ETH.ID}"; })[0];
+                      if (!port || !port.receivedBytesPerSec || port.receivedBytesPerSec === "18446744073709551615") return 0;
+                      var val = parseFloat(port.receivedBytesPerSec);
+                      return (val > 0) ? (val * 8) : 0;
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+            - uuid: '44444444444444448444444444444424'
+              name: 'ETH Port [{#ETH.LOC}]: Bits sent'
+              type: DEPENDENT
+              key: 'oceanstor.eth.tx[{#ETH.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: bps
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var port = (data.eth_ports || []).filter(function(p) { return p.ID == "{#ETH.ID}"; })[0];
+                      if (!port || !port.transmittedBytesPerSec || port.transmittedBytesPerSec === "18446744073709551615") return 0;
+                      var val = parseFloat(port.transmittedBytesPerSec);
+                      return (val > 0) ? (val * 8) : 0;
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#ETH.ID}'
+              path: $.ID
+            - lld_macro: '{#ETH.LOC}'
+              path: $.LOCATION
+            - lld_macro: '{#ETH.STATUS}'
+              path: $.RUNNINGSTATUS
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.eth_ports
+        - uuid: '33333333333343338333333333333306'
+          name: 'Discovery: Fans'
+          type: DEPENDENT
+          key: oceanstor.discovery.fan
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444409'
+              name: 'Fan [{#FAN.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.fan.health[{#FAN.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.fans[?(@.ID == "{#FAN.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: fans
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555507'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.fan.health[{#FAN.ID}])<>1'
+                  name: 'Fan [{#FAN.LOC}]: Отказ вентилятора (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#FAN.ID}'
+              path: $.ID
+            - lld_macro: '{#FAN.LOC}'
+              path: $.LOCATION
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.fans
+        - uuid: '33333333333343338333333333333308'
+          name: 'Discovery: FC Ports'
+          type: DEPENDENT
+          key: oceanstor.discovery.fc
+          delay: '0'
+          filter:
+            conditions:
+              - macro: '{#FC.STATUS}'
+                value: ^10$
+                formulaid: A
+          item_prototypes:
+            - uuid: '44444444444444448444444444444412'
+              name: 'FC Port [{#FC.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.fc.health[{#FC.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.fc_ports[?(@.ID == "{#FC.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555510'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.fc.health[{#FC.ID}])<>1'
+                  name: 'FC Port [{#FC.LOC}]: Ошибка FC-порта (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+            - uuid: '44444444444444448444444444444413'
+              name: 'FC Port [{#FC.LOC}]: Link Status'
+              type: DEPENDENT
+              key: 'oceanstor.fc.link[{#FC.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.fc_ports[?(@.ID == "{#FC.ID}")].RUNNINGSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555511'
+                  expression: 'change(/Huawei OceanStor Universal by HTTP/oceanstor.fc.link[{#FC.ID}])<>0 and last(/Huawei OceanStor Universal by HTTP/oceanstor.fc.link[{#FC.ID}])<>10'
+                  name: 'FC Port [{#FC.LOC}]: Потеря FC-линка (Link Down)'
+                  priority: HIGH
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#FC.ID}'
+              path: $.ID
+            - lld_macro: '{#FC.LOC}'
+              path: $.LOCATION
+            - lld_macro: '{#FC.STATUS}'
+              path: $.RUNNINGSTATUS
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.fc_ports
+        - uuid: '33333333333343338333333333333313'
+          name: 'Discovery: File Systems'
+          type: DEPENDENT
+          key: oceanstor.discovery.fs
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444421'
+              name: 'FS [{#FS.NAME}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.fs.health[{#FS.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.filesystems[?(@.ID == "{#FS.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: filesystems
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555520'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.fs.health[{#FS.ID}])<>1'
+                  name: 'FS [{#FS.NAME}]: Проблема с файловой системой (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+            - uuid: '44444444444444448444444444444422'
+              name: 'FS [{#FS.NAME}]: Used Capacity %'
+              type: DEPENDENT
+              key: 'oceanstor.fs.used.pct[{#FS.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: '%'
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var fs = (data.filesystems || []).filter(function(f) { return f.ID == "{#FS.ID}"; })[0];
+                      if (!fs) return 0;
+                      var total = parseFloat(fs.CAPACITY);
+                      var avail = parseFloat(fs.AVAILABLECAPCITY);
+                      if (!total || total === 0) return 0;
+                      return (((total - avail) / total) * 100).toFixed(2);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: filesystems
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555521'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.fs.used.pct[{#FS.ID}])>{$HUAWEI.QUOTA.WARN}'
+                  name: 'FS [{#FS.NAME}]: Файловая система заполнена более {$HUAWEI.QUOTA.WARN}% ({ITEM.LASTVALUE}%)'
+                  priority: WARNING
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#FS.ID}'
+              path: $.ID
+            - lld_macro: '{#FS.NAME}'
+              path: $.NAME
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.filesystems
+        - uuid: '33333333333343338333333333333312'
+          name: 'Discovery: Logical Interfaces (Mgmt & NFS)'
+          type: DEPENDENT
+          key: oceanstor.discovery.lif
+          delay: '0'
+          filter:
+            conditions:
+              - macro: '{#LIF.NAME}'
+                value: '.*MAINTENANCE.*'
+                operator: NOT_MATCHES_REGEX
+                formulaid: A
+          item_prototypes:
+            - uuid: '44444444444444448444444444444420'
+              name: 'LIF [{#LIF.NAME} - {#LIF.IP}]: Running Status'
+              type: DEPENDENT
+              key: 'oceanstor.lif.status[{#LIF.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.lifs[?(@.ID == "{#LIF.ID}")].RUNNINGSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555518'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.lif.status[{#LIF.ID}])<>10'
+                  name: 'LIF [{#LIF.NAME} - {#LIF.IP}]: Логический интерфейс недоступен / Link Down (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#LIF.ID}'
+              path: $.ID
+            - lld_macro: '{#LIF.IP}'
+              path: $.IPV4ADDR
+            - lld_macro: '{#LIF.NAME}'
+              path: $.NAME
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.lifs
+        - uuid: '33333333333343338333333333333311'
+          name: 'Discovery: LUNs'
+          type: DEPENDENT
+          key: oceanstor.discovery.luns
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444426'
+              name: 'LUN [{#LUN.NAME}]: Allocated Space'
+              type: DEPENDENT
+              key: 'oceanstor.lun.alloc.bytes[{#LUN.ID}]'
+              delay: '0'
+              units: B
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var lun = (data.luns || []).filter(function(l) { return l.ID == "{#LUN.ID}"; })[0];
+                      if (!lun) return 0;
+                      return Math.round((parseFloat(lun.ALLOCCAPACITY) || 0) * 512);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: luns
+            - uuid: '44444444444444448444444444444427'
+              name: 'LUN [{#LUN.NAME}]: Allocated %'
+              type: DEPENDENT
+              key: 'oceanstor.lun.alloc.pct[{#LUN.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: '%'
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var lun = (data.luns || []).filter(function(l) { return l.ID == "{#LUN.ID}"; })[0];
+                      if (!lun || lun.ALLOCTYPE == "0") return 0;
+                      
+                      var total = parseFloat(lun.CAPACITY) || 0;
+                      var alloc = parseFloat(lun.ALLOCCAPACITY) || 0;
+                      if (total === 0) return 0;
+                      return ((alloc / total) * 100).toFixed(2);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: luns
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555522'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.lun.alloc.pct[{#LUN.ID}])>{$HUAWEI.POOL.WARN}'
+                  name: 'LUN [{#LUN.NAME}]: Выделено более {$HUAWEI.POOL.WARN}% ({ITEM.LASTVALUE}%)'
+                  priority: WARNING
+            - uuid: '44444444444444448444444444444418'
+              name: 'LUN [{#LUN.NAME}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.lun.health[{#LUN.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.luns[?(@.ID == "{#LUN.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: luns
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555516'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.lun.health[{#LUN.ID}])<>1'
+                  name: 'LUN [{#LUN.NAME}]: Ошибка тома LUN (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+            - uuid: '44444444444444448444444444444425'
+              name: 'LUN [{#LUN.NAME}]: Total Capacity'
+              type: DEPENDENT
+              key: 'oceanstor.lun.total.bytes[{#LUN.ID}]'
+              delay: '0'
+              units: B
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var lun = (data.luns || []).filter(function(l) { return l.ID == "{#LUN.ID}"; })[0];
+                      if (!lun) return 0;
+                      return Math.round((parseFloat(lun.CAPACITY) || 0) * 512);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: luns
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#LUN.ID}'
+              path: $.ID
+            - lld_macro: '{#LUN.NAME}'
+              path: $.NAME
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.luns
+        - uuid: '33333333333343338333333333333301'
+          name: 'Discovery: Storage Pools'
+          type: DEPENDENT
+          key: oceanstor.discovery.pools
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444401'
+              name: 'Pool [{#POOL.NAME}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.pool.health[{#POOL.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.pools[?(@.ID == "{#POOL.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: pools
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555501'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.pool.health[{#POOL.ID}])<>1'
+                  name: 'Pool [{#POOL.NAME}]: Деградация или ошибка пула (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+            - uuid: '44444444444444448444444444444402'
+              name: 'Pool [{#POOL.NAME}]: Used Capacity %'
+              type: DEPENDENT
+              key: 'oceanstor.pool.used.pct[{#POOL.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: '%'
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var pool = data.pools.filter(function(p) { return p.ID == "{#POOL.ID}"; })[0];
+                      var total = parseFloat(pool.USERTOTALCAPACITY);
+                      var free = parseFloat(pool.USERFREECAPACITY);
+                      if (!total || total === 0) return 0;
+                      return (((total - free) / total) * 100).toFixed(2);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: pools
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555502'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.pool.used.pct[{#POOL.ID}])>{$HUAWEI.POOL.WARN}'
+                  name: 'Pool [{#POOL.NAME}]: Заполнено более {$HUAWEI.POOL.WARN}% ({ITEM.LASTVALUE}%)'
+                  priority: WARNING
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#POOL.ID}'
+              path: $.ID
+            - lld_macro: '{#POOL.NAME}'
+              path: $.NAME
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.pools
+        - uuid: '33333333333343338333333333333305'
+          name: 'Discovery: Power Supplies (PSU)'
+          type: DEPENDENT
+          key: oceanstor.discovery.psu
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444408'
+              name: 'PSU [{#PSU.LOC}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.psu.health[{#PSU.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.psus[?(@.ID == "{#PSU.ID}")].HEALTHSTATUS.first()'
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: power
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555506'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.psu.health[{#PSU.ID}])<>1'
+                  name: 'PSU [{#PSU.LOC}]: Отказ блока питания (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#PSU.ID}'
+              path: $.ID
+            - lld_macro: '{#PSU.LOC}'
+              path: $.LOCATION
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.psus
+        - uuid: '33333333333343338333333333333304'
+          name: 'Discovery: NFS Quotas'
+          type: DEPENDENT
+          key: oceanstor.discovery.quotas
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444428'
+              name: 'Quota [{#QUOTA.NAME}]: Total Limit'
+              type: DEPENDENT
+              key: 'oceanstor.quota.total.bytes[{#QUOTA.ID}]'
+              delay: '0'
+              units: B
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var q = (data.quotas || []).filter(function(item) { return item.ID == "{#QUOTA.ID}"; })[0];
+                      if (!q) return 0;
+                      var hard = parseFloat(q.SPACEHARDQUOTA);
+                      var soft = parseFloat(q.SPACESOFTQUOTA);
+                      var limit = (hard && hard > 0) ? hard : ((soft && soft > 0) ? soft : 0);
+                      return Math.round(limit);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: quotas
+            - uuid: '44444444444444448444444444444407'
+              name: 'Quota [{#QUOTA.NAME}]: Used Space'
+              type: DEPENDENT
+              key: 'oceanstor.quota.used.bytes[{#QUOTA.ID}]'
+              delay: '0'
+              units: B
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var q = (data.quotas || []).filter(function(item) { return item.ID == "{#QUOTA.ID}"; })[0];
+                      if (!q || q.SPACEUSED === "18446744073709551615") return 0;
+                      return Math.round(parseFloat(q.SPACEUSED) || 0);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: quotas
+            - uuid: '44444444444444448444444444444406'
+              name: 'Quota [{#QUOTA.NAME}]: Used %'
+              type: DEPENDENT
+              key: 'oceanstor.quota.used.pct[{#QUOTA.ID}]'
+              delay: '0'
+              value_type: FLOAT
+              units: '%'
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var q = (data.quotas || []).filter(function(item) { return item.ID == "{#QUOTA.ID}"; })[0];
+                      if (!q) return 0;
+                      var used = (q.SPACEUSED === "18446744073709551615") ? 0 : (parseFloat(q.SPACEUSED) || 0);
+                      var hard = parseFloat(q.SPACEHARDQUOTA);
+                      var soft = parseFloat(q.SPACESOFTQUOTA);
+                      var limit = (hard && hard > 0) ? hard : ((soft && soft > 0) ? soft : 0);
+                      if (limit === 0) return 0;
+                      return ((used / limit) * 100).toFixed(2);
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: quotas
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555505'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.quota.used.pct[{#QUOTA.ID}])>{$HUAWEI.QUOTA.WARN}'
+                  name: 'Quota [{#QUOTA.NAME}]: Заполнено более {$HUAWEI.QUOTA.WARN}% ({ITEM.LASTVALUE}%)'
+                  priority: WARNING
+          master_item:
+            key: oceanstor.api.get
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var data = JSON.parse(value);
+                  var quotas = data.quotas || [];
+                  var result = [];
+                  quotas.forEach(function(q) {
+                      var hard = parseFloat(q.SPACEHARDQUOTA);
+                      var soft = parseFloat(q.SPACESOFTQUOTA);
+                      var limit = (hard && hard > 0) ? hard : ((soft && soft > 0) ? soft : 0);
+                      if (limit > 0) {
+                          result.push({
+                              "{#QUOTA.ID}": q.ID,
+                              "{#QUOTA.NAME}": q.RESUSENAME || ('Quota_' + q.ID)
+                          });
+                      }
+                  });
+                  return JSON.stringify(result);
+      macros:
+        - macro: '{$HUAWEI.API.PASSWORD}'
+          value: password
+        - macro: '{$HUAWEI.API.URL}'
+          value: 'https://10.10.10'
+        - macro: '{$HUAWEI.API.USER}'
+          value: zabbix
+        - macro: '{$HUAWEI.CTRL.CPU.WARN}'
+          value: '90'
+        - macro: '{$HUAWEI.DISK.TEMP.WARN}'
+          value: '55'
+        - macro: '{$HUAWEI.ENC.TEMP.WARN}'
+          value: '45'
+        - macro: '{$HUAWEI.POOL.WARN}'
+          value: '100'
+        - macro: '{$HUAWEI.QUOTA.WARN}'
+          value: '80'
+      dashboards:
+        - uuid: '66666666666646668666666666666601'
+          name: 'Huawei OceanStor Overview'
+          pages:
+            - name: 'Capacity, CPU & Network'
+              widgets:
+                - type: item
+                  name: 'System Health Status'
+                  width: '36'
+                  height: '3'
+                  fields:
+                    - type: INTEGER
+                      name: decimal_places
+                      value: '0'
+                    - type: ITEM
+                      name: itemid.0
+                      value:
+                        host: 'Huawei OceanStor Universal by HTTP'
+                        key: oceanstor.system.health
+                    - type: STRING
+                      name: thresholds.0.color
+                      value: 1A7C11
+                    - type: STRING
+                      name: thresholds.0.threshold
+                      value: '1'
+                    - type: STRING
+                      name: thresholds.1.color
+                      value: E53935
+                    - type: STRING
+                      name: thresholds.1.threshold
+                      value: '2'
+                - type: honeycomb
+                  name: 'NFS & LUNs: Used Space (Bytes)'
+                  'y': '3'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: STRING
+                      name: items.0
+                      value: 'Quota [*]: Used Space'
+                    - type: STRING
+                      name: items.1
+                      value: 'LUN [*]: Allocated Space'
+                    - type: STRING
+                      name: primary_label
+                      value: '{{ITEM.NAME}.regsub("^.*\[(.*)\]:.*", \1)}'
+                    - type: STRING
+                      name: reference
+                      value: YSQJK
+                    - type: STRING
+                      name: thresholds.0.color
+                      value: 2E7D32
+                    - type: STRING
+                      name: thresholds.0.threshold
+                      value: '0'
+                - type: honeycomb
+                  name: 'NFS & LUNs: Total Capacity (Bytes)'
+                  'y': '8'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: STRING
+                      name: items.0
+                      value: 'LUN [*]: Total Capacity'
+                    - type: STRING
+                      name: items.1
+                      value: 'Quota [*]: Total Limit'
+                    - type: STRING
+                      name: primary_label
+                      value: '{{ITEM.NAME}.regsub("^.*\[(.*)\]:.*", \1)}'
+                    - type: STRING
+                      name: reference
+                      value: TQDMU
+                    - type: STRING
+                      name: thresholds.0.color
+                      value: 2E7D32
+                    - type: STRING
+                      name: thresholds.0.threshold
+                      value: '0'
+                - type: honeycomb
+                  name: 'NFS & LUNs: Used Capacity (%)'
+                  'y': '13'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: STRING
+                      name: items.0
+                      value: 'Quota [*]: Used %'
+                    - type: STRING
+                      name: items.1
+                      value: 'LUN [*]: Allocated %'
+                    - type: STRING
+                      name: primary_label
+                      value: '{{ITEM.NAME}.regsub("^.*\[(.*)\]:.*", \1)}'
+                    - type: STRING
+                      name: reference
+                      value: NHWJK
+                    - type: STRING
+                      name: thresholds.0.color
+                      value: 388E3C
+                    - type: STRING
+                      name: thresholds.0.threshold
+                      value: '0'
+                    - type: STRING
+                      name: thresholds.1.color
+                      value: FFFF00
+                    - type: STRING
+                      name: thresholds.1.threshold
+                      value: '75'
+                    - type: STRING
+                      name: thresholds.2.color
+                      value: FF465C
+                    - type: STRING
+                      name: thresholds.2.threshold
+                      value: '80'
+                - type: honeycomb
+                  name: 'File Systems & Storage Pools: Used Capacity (%)'
+                  'y': '18'
+                  width: '72'
+                  height: '5'
+                  fields:
+                    - type: STRING
+                      name: items.0
+                      value: 'FS [*]: Used Capacity %'
+                    - type: STRING
+                      name: items.1
+                      value: 'Pool [*]: Used Capacity %'
+                    - type: STRING
+                      name: primary_label
+                      value: '{{ITEM.NAME}.regsub("^.*\[(.*)\]:.*", \1)}'
+                    - type: STRING
+                      name: reference
+                      value: MIMIA
+                    - type: STRING
+                      name: thresholds.0.color
+                      value: 43A047
+                    - type: STRING
+                      name: thresholds.0.threshold
+                      value: '0'
+                    - type: STRING
+                      name: thresholds.1.color
+                      value: FFFF00
+                    - type: STRING
+                      name: thresholds.1.threshold
+                      value: '75'
+                    - type: STRING
+                      name: thresholds.2.color
+                      value: FF465C
+                    - type: STRING
+                      name: thresholds.2.threshold
+                      value: '80'
+                - type: svggraph
+                  name: 'Controllers: CPU Usage (%)'
+                  'y': '23'
+                  width: '36'
+                  height: '6'
+                  fields:
+                    - type: STRING
+                      name: ds.0.color
+                      value: 1A7C11
+                    - type: INTEGER
+                      name: ds.0.fill
+                      value: '0'
+                    - type: STRING
+                      name: ds.0.items.0
+                      value: 'Controller [*]: CPU Usage'
+                    - type: INTEGER
+                      name: ds.0.width
+                      value: '2'
+                - type: item
+                  name: 'Active Critical/Major Alarms'
+                  x: '36'
+                  width: '36'
+                  height: '3'
+                  fields:
+                    - type: INTEGER
+                      name: decimal_places
+                      value: '0'
+                    - type: ITEM
+                      name: itemid.0
+                      value:
+                        host: 'Huawei OceanStor Universal by HTTP'
+                        key: oceanstor.alarms.count
+                    - type: STRING
+                      name: thresholds.0.color
+                      value: 1A7C11
+                    - type: STRING
+                      name: thresholds.0.threshold
+                      value: '0'
+                    - type: STRING
+                      name: thresholds.1.color
+                      value: E53935
+                    - type: STRING
+                      name: thresholds.1.threshold
+                      value: '1'
+                - type: svggraph
+                  name: 'Network: LIF & ETH Link Status (10 = Up)'
+                  x: '36'
+                  'y': '23'
+                  width: '36'
+                  height: '6'
+                  fields:
+                    - type: STRING
+                      name: ds.0.color
+                      value: 4CAF50
+                    - type: INTEGER
+                      name: ds.0.fill
+                      value: '0'
+                    - type: STRING
+                      name: ds.0.items.0
+                      value: 'ETH Port [*]: Bits received'
+                    - type: INTEGER
+                      name: ds.0.width
+                      value: '2'
+                    - type: STRING
+                      name: ds.1.color
+                      value: 0040FF
+                    - type: INTEGER
+                      name: ds.1.fill
+                      value: '0'
+                    - type: STRING
+                      name: ds.1.items.0
+                      value: 'ETH Port [*]: Bits sent'
+                    - type: INTEGER
+                      name: ds.1.width
+                      value: '2'
+                    - type: STRING
+                      name: reference
+                      value: ULSTZ
+                    - type: INTEGER
+                      name: righty
+                      value: '0'
+      valuemaps:
+        - uuid: '77777777777747778777777777777701'
+          name: 'Huawei OceanStor Health Status'
+          mappings:
+            - value: '1'
+              newvalue: NORMAL
+            - value: '2'
+              newvalue: FAULT
+            - value: '3'
+              newvalue: PRE-FAIL
+            - value: '5'
+              newvalue: DEGRADED
