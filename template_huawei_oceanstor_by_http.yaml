@@ -146,7 +146,8 @@ zabbix_export:
                 bbus: bbus,
                 enclosures: fetchEndpoint('/enclosure'),
                 luns: fetchAllPages('/lun'),
-                lifs: fetchAllPages('/lif')
+                lifs: fetchAllPages('/lif'),
+                failover_groups: fetchEndpoint('/failovergroup?range=[0-1000]')
             };
             
             // 4. Закрытие сессии
@@ -510,6 +511,61 @@ zabbix_export:
             - type: JSONPATH
               parameters:
                 - $.eth_ports
+        - uuid: '33333333333343338333333333333314'
+          name: 'Discovery: Failover Groups'
+          type: DEPENDENT
+          key: oceanstor.discovery.failovergroup
+          delay: '0'
+          item_prototypes:
+            - uuid: '44444444444444448444444444444430'
+              name: 'Failover Group [{#FG.NAME}]: Health Status'
+              type: DEPENDENT
+              key: 'oceanstor.fg.health[{#FG.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var fgId = "{#FG.ID}";
+                      
+                      // Ищем все логические порты (LIF), привязанные к этой группе отказоустойчивости
+                      var linkedLifs = (data.lifs || []).filter(function(l) {
+                          return l.FAILOVERGROUPID == fgId;
+                      });
+                      
+                      // Если к группе не привязаны порты (например, служебная System-defined), считаем нормой (1)
+                      if (linkedLifs.length === 0) return 1;
+                      
+                      // Проверяем, что хотя бы один порт группы в состоянии Link Up (10)
+                      var activeLifs = linkedLifs.filter(function(l) {
+                          return l.RUNNINGSTATUS == 10;
+                      });
+                      
+                      if (activeLifs.length === 0) return 2; // Все порты группы упали (Fault)
+                      if (activeLifs.length < linkedLifs.length) return 5; // Часть портов упала (Degraded)
+                      return 1; // Все порты группы активны (Normal)
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555524'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.fg.health[{#FG.ID}])<>1'
+                  name: 'Failover Group [{#FG.NAME}]: Деградация или ошибка группы отказоустойчивости (Status={ITEM.LASTVALUE})'
+                  priority: HIGH
+          master_item:
+            key: oceanstor.api.get
+          lld_macro_paths:
+            - lld_macro: '{#FG.ID}'
+              path: $.ID
+            - lld_macro: '{#FG.NAME}'
+              path: $.NAME
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.failover_groups
         - uuid: '33333333333343338333333333333306'
           name: 'Discovery: Fans'
           type: DEPENDENT
@@ -684,6 +740,29 @@ zabbix_export:
                 operator: NOT_MATCHES_REGEX
                 formulaid: A
           item_prototypes:
+            - uuid: '44444444444444448444444444444429'
+              name: 'LIF [{#LIF.NAME} - {#LIF.IP}]: Failover State (0=Home, 1=Failed Over)'
+              type: DEPENDENT
+              key: 'oceanstor.lif.failover[{#LIF.ID}]'
+              delay: '0'
+              preprocessing:
+                - type: JAVASCRIPT
+                  parameters:
+                    - |
+                      var data = JSON.parse(value);
+                      var lif = (data.lifs || []).filter(function(l) { return l.ID == "{#LIF.ID}"; })[0];
+                      if (!lif || !lif.HOMEPORTNAME || !lif.CURRENTPORTNAME) return 0;
+                      return (lif.HOMEPORTNAME === lif.CURRENTPORTNAME) ? 0 : 1;
+              master_item:
+                key: oceanstor.api.get
+              tags:
+                - tag: component
+                  value: network
+              trigger_prototypes:
+                - uuid: '55555555555545558555555555555523'
+                  expression: 'last(/Huawei OceanStor Universal by HTTP/oceanstor.lif.failover[{#LIF.ID}])=1'
+                  name: 'LIF [{#LIF.NAME} - {#LIF.IP}]: Интерфейс переключён на резервный порт (Failover Active)'
+                  priority: WARNING
             - uuid: '44444444444444448444444444444420'
               name: 'LIF [{#LIF.NAME} - {#LIF.IP}]: Running Status'
               type: DEPENDENT
@@ -1030,7 +1109,7 @@ zabbix_export:
         - macro: '{$HUAWEI.ENC.TEMP.WARN}'
           value: '45'
         - macro: '{$HUAWEI.POOL.WARN}'
-          value: '100'
+          value: '85'
         - macro: '{$HUAWEI.QUOTA.WARN}'
           value: '80'
       dashboards:
